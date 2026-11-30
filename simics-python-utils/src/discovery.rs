@@ -194,12 +194,18 @@ fn discover_with_overrides(
 ) -> Result<PythonEnvironment> {
     let bundled = try_bundled_paths(simics_base);
 
+    // Stale, empty or flag-style values are ignored, as before, so discovery falls through
+    let usable = |inc: &str, lib: &str| {
+        Path::new(inc.strip_prefix("-I").unwrap_or(inc)).is_dir() && Path::new(lib).is_file()
+    };
     if let (Some(include), Some(ldflags)) = (include_override, ldflags_override) {
-        let mini_python = match &bundled {
-            Ok(env) => env.mini_python.clone(),
-            Err(_) => resolver_wrapper(simics_base),
-        };
-        return from_overrides(mini_python, &include, &ldflags);
+        if usable(&include, &ldflags) {
+            let mini_python = match &bundled {
+                Ok(env) => env.mini_python.clone(),
+                Err(_) => resolver_wrapper(simics_base),
+            };
+            return from_overrides(mini_python, &include, &ldflags);
+        }
     }
 
     let bundled_err = match bundled {
