@@ -384,25 +384,33 @@ fn locate_library(
         let dll = prefix.join(format!("python{}{}.dll", v.major, v.minor));
         return Ok((prefix.clone(), dll, prefix.join("libs")));
     }
-    let dir = PathBuf::from(&a.libdir);
+    // 1033's conda-built sysconfig records a placeholder LIBDIR, so also look relative to the
+    // interpreter: its prefix's lib/ and sys/lib/ (where the package keeps libpython).
+    let exe_prefix = Path::new(&a.executable).parent().and_then(Path::parent);
+    let dirs: Vec<PathBuf> = std::iter::once(PathBuf::from(&a.libdir))
+        .chain([Some(PathBuf::from(&a.base_prefix)), exe_prefix.map(Path::to_path_buf)].into_iter().flatten()
+            .flat_map(|p| [p.join("lib"), p.join("sys").join("lib")]))
+        .collect();
     // LDLIBRARY can be a static libpythonX.Y.a (Debian/Ubuntu); the shared one sits next to it
     let derived = [
         format!("libpython{}.{}.so.1.0", v.major, v.minor),
         format!("libpython{}.{}.so", v.major, v.minor),
     ];
-    let name = [&a.instsoname, &a.ldlibrary]
-        .into_iter()
-        .chain(derived.iter())
-        .filter(|n| n.contains(".so"))
-        .find(|n| dir.join(n).is_file())
-        .ok_or_else(|| {
-            anyhow!(
-                "No shared libpython found in {} (LDLIBRARY={}); install the Python development package",
-                dir.display(),
-                a.ldlibrary
-            )
-        })?;
-    Ok((dir.clone(), dir.join(name), dir))
+    for dir in &dirs {
+        let found = [&a.instsoname, &a.ldlibrary]
+            .into_iter()
+            .chain(derived.iter())
+            .filter(|n| n.contains(".so"))
+            .find(|n| dir.join(n).is_file());
+        if let Some(name) = found {
+            return Ok((dir.clone(), dir.join(name), dir.clone()));
+        }
+    }
+    Err(anyhow!(
+        "No shared libpython found in {} (LDLIBRARY={}); install the Python development package",
+        dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "),
+        a.ldlibrary
+    ))
 }
 
 fn try_resolver(simics_base: &Path) -> Result<PythonEnvironment> {
@@ -900,6 +908,28 @@ mod tests {
         assert_eq!(env.version.minor, 12);
         assert_eq!(env.mini_python, temp.path().join("bin").join("mini-python"));
         // LDLIBRARY is static; the shared INSTSONAME is what must be linked
+        assert_eq!(env.lib_filename()?, "libpython3.12.so.1.0");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolver_finds_library_when_libdir_is_a_placeholder() -> Result<()> {
+        // 1033's conda-built sysconfig records a LIBDIR that does not exist on this machine
+        let temp = TempDir::new()?;
+        let linux64 = temp.path().join("pkg").join("linux64");
+        let sys_lib = linux64.join("sys").join("lib");
+        fs::create_dir_all(&sys_lib)?;
+        fs::write(sys_lib.join("libpython3.12.so.1.0"), "")?;
+        let include = linux64.join("include").join("python3.12");
+        fs::create_dir_all(&include)?;
+        let out = format!(
+            "include={}\nlibdir=/home/conda/placeholder/lib\nldlibrary=libpython3.12.a\ninstsoname=\nversion=3.12.3\nexecutable={}\nbase_prefix=/home/conda/placeholder\n",
+            include.display(),
+            linux64.join("bin").join("python3").display()
+        );
+        create_stub_resolver(temp.path(), &out, 0)?;
+        let env = discover_with_overrides(temp.path(), None, None)?;
         assert_eq!(env.lib_filename()?, "libpython3.12.so.1.0");
         Ok(())
     }
