@@ -3,16 +3,12 @@
 
 use crate::{environment::PackageSource, PythonEnvironment, PythonVersion};
 use anyhow::{anyhow, Result};
-use ispm_wrapper::{
-    data::InstalledPackage,
-    ispm::{self, GlobalOptions},
-};
 use std::{
     env,
     fs::read_dir,
     path::{Path, PathBuf},
+    process::Command,
 };
-use versions::Versioning;
 
 #[cfg(not(windows))]
 /// The name of the binary/library/object subdirectory on linux systems
@@ -165,71 +161,6 @@ fn find_libpython_in_dir_with_config(
 }
 
 // ============================================================================
-// ISPM Package Discovery
-// ============================================================================
-
-/// Find the latest Python package (1033) for a given Simics major version using ISPM API
-fn find_latest_python_package(simics_major_version: u32) -> Result<InstalledPackage> {
-    let packages = ispm::packages::list(&GlobalOptions::default())
-        .map_err(|e| anyhow!("Failed to query ISPM for installed packages: {}", e))?;
-
-    let installed = packages
-        .installed_packages
-        .as_ref()
-        .ok_or_else(|| anyhow!("No installed packages found"))?;
-
-    // Filter for Python packages (1033) matching the major version
-    let python_packages: Vec<_> = installed
-        .iter()
-        .filter(|pkg| pkg.package_number == 1033)
-        .filter(|pkg| pkg.name == "Python")
-        .filter(|pkg| {
-            // Check if the version starts with the expected major version
-            pkg.version
-                .starts_with(&format!("{}.", simics_major_version))
-        })
-        .collect();
-
-    if python_packages.is_empty() {
-        return Err(anyhow!(
-            "No Python packages found for Simics major version {}",
-            simics_major_version
-        ));
-    }
-
-    // Find the package with the highest version
-    let latest_package = python_packages
-        .iter()
-        .max_by(|a, b| {
-            let version_a = Versioning::new(&a.version).unwrap_or_default();
-            let version_b = Versioning::new(&b.version).unwrap_or_default();
-            version_a.cmp(&version_b)
-        })
-        .ok_or_else(|| anyhow!("Failed to find latest Python package"))?;
-
-    Ok((*latest_package).clone())
-}
-
-/// Extract Simics major version using hints and fallbacks
-fn detect_simics_major_version_from_base(simics_base: &Path) -> Result<u32> {
-    if let Some(dir_name) = simics_base.file_name().and_then(|n| n.to_str()) {
-        // Look for patterns like "simics-7.57.0" or "simics-6.0.191"
-        if let Some(version_part) = dir_name.strip_prefix("simics-") {
-            if let Some(major_str) = version_part.split('.').next() {
-                if let Ok(major) = major_str.parse::<u32>() {
-                    return Ok(major);
-                }
-            }
-        }
-    }
-
-    Err(anyhow!(
-        "Unable to determine Simics major version from SIMICS base path {}; expected directory name like simics-x.x.x",
-        simics_base.display()
-    ))
-}
-
-// ============================================================================
 // Public API
 // ============================================================================
 
@@ -241,75 +172,90 @@ pub fn discover_python_environment() -> Result<PythonEnvironment> {
     discover_python_environment_from_base(simics_base)
 }
 
-/// Discover Python environment from a specific Simics base path
+/// Discover the Python environment Simics will run for a specific Simics base path.
+///
+/// Order: `PYTHON3_INCLUDE`/`PYTHON3_LDFLAGS` overrides, the legacy bundled layout, then
+/// Simics' own resolver (`<base>/bin/mini-python`, which honors `SIMICS_PYTHON` and
+/// `SIMICS_PYTHON_PACKAGE`).
 pub fn discover_python_environment_from_base<P: AsRef<Path>>(
     simics_base: P,
 ) -> Result<PythonEnvironment> {
-    let simics_base = simics_base.as_ref();
-
-    // Try bundled paths first (Simics base package 1000)
-    let bundled_err = match try_bundled_paths(simics_base) {
-        Ok(env) => return Ok(env.with_source(PackageSource::Bundled)),
-        Err(err) => err.context("Bundled discovery failed"),
-    };
-
-    // Try separate Python package discovery (Simics 1033)
-    let separate_err = match try_separate_python_package_discovery(simics_base) {
-        Ok(env) => return Ok(env.with_source(PackageSource::SeparatePackage)),
-        Err(err) => err.context("Separate package discovery failed"),
-    };
-
-    Err(anyhow!(
-        "Python environment not found in bundled location ({}) or through separate package discovery\nBundled error: {:#}\nSeparate error: {:#}",
-        simics_base.join(HOST_DIRNAME).display(),
-        bundled_err,
-        separate_err
-    ))
+    discover_with_overrides(
+        simics_base.as_ref(),
+        env::var(PYTHON3_INCLUDE_ENV).ok(),
+        env::var(PYTHON3_LDFLAGS_ENV).ok(),
+    )
 }
 
-/// Try to discover Python environment from bundled Simics base package paths
+fn discover_with_overrides(
+    simics_base: &Path,
+    include_override: Option<String>,
+    ldflags_override: Option<String>,
+) -> Result<PythonEnvironment> {
+    let bundled = try_bundled_paths(simics_base);
+
+    if let (Some(include), Some(ldflags)) = (include_override, ldflags_override) {
+        let mini_python = match &bundled {
+            Ok(env) => env.mini_python.clone(),
+            Err(_) => resolver_wrapper(simics_base),
+        };
+        return from_overrides(mini_python, &include, &ldflags);
+    }
+
+    let bundled_err = match bundled {
+        Ok(env) => return Ok(env),
+        Err(err) => err,
+    };
+
+    try_resolver(simics_base).map_err(|resolver_err| {
+        anyhow!(
+            "No usable Python found for Simics at {}. To fix this, do one of: \
+             install Simics package 1033 (Python), set SIMICS_PYTHON to a Python 3.10+ \
+             interpreter with its headers, or put Python 3.10+ with its headers on PATH.\n\
+             Bundled error: {:#}\nResolver error: {:#}",
+            simics_base.display(),
+            bundled_err,
+            resolver_err
+        )
+    })
+}
+
+fn from_overrides(mini_python: PathBuf, include: &str, ldflags: &str) -> Result<PythonEnvironment> {
+    let include_dir = PathBuf::from(include.strip_prefix("-I").unwrap_or(include));
+    let lib_path = PathBuf::from(ldflags);
+    let lib_dir = lib_path
+        .parent()
+        .ok_or_else(|| anyhow!("Library path has no parent directory"))?
+        .to_path_buf();
+    // The version comes from the include directory name, e.g. include/python3.10
+    let version = PythonVersion::parse_from_include_dir(&include_dir)?;
+    let env = PythonEnvironment::new(
+        mini_python,
+        include_dir,
+        lib_dir.clone(),
+        lib_path,
+        lib_dir,
+        version,
+        PackageSource::Override,
+    );
+    env.validate()?;
+    Ok(env)
+}
+
+/// Legacy layout: `<base>/linux64/bin/mini-python` is a real executable with Python beside it
 fn try_bundled_paths(simics_base: &Path) -> Result<PythonEnvironment> {
     let base_path = simics_base.join(HOST_DIRNAME);
-    discover_from_base_path(base_path)
-}
-
-/// Try to discover Python environment using separate ISPM-based package discovery
-fn try_separate_python_package_discovery(simics_base: &Path) -> Result<PythonEnvironment> {
-    // Detect the Simics major version using multiple strategies
-    let major_version = detect_simics_major_version_from_base(simics_base)?;
-
-    // Find the latest Python package for this specific major version
-    let python_package = find_latest_python_package(major_version)?;
-
-    println!(
-        "cargo:warning=Using separate Python package: {} (version {})",
-        python_package.name, python_package.version
-    );
-
-    // Get the first path from the installed package
-    let package_path = python_package.paths.first().ok_or_else(|| {
-        anyhow!(
-            "No installation paths found for Python package {}",
-            python_package.name
-        )
-    })?;
-
-    // Construct the path to the host-specific directory
-    let python_package_path = package_path.join(HOST_DIRNAME);
-
-    discover_from_base_path(python_package_path)
-}
-
-/// Common discovery logic for both package types
-fn discover_from_base_path(base_path: PathBuf) -> Result<PythonEnvironment> {
-    // SIMICS_BASE/HOST_DIRNAME/bin/mini-python
     let mini_python = find_mini_python(&base_path)?;
-    // SIMICS_BASE/HOST_DIRNAME/include/python3.X
-    let include_dir = find_python_include(&base_path)?;
-    // Unix: SIMICS_BASE/HOST_DIRNAME/sys/lib/libpython3.X.so.Y.Z
-    // Windows: SIMICS_BASE/HOST_DIRNAME/lib/python3.X/python3.X.dll
+    // With package 1033 the Base mini-python is a wrapper script, not the interpreter
+    #[cfg(unix)]
+    if !is_elf(&mini_python) {
+        return Err(anyhow!(
+            "{} is not an ELF executable",
+            mini_python.display()
+        ));
+    }
+    let include_dir = find_python_subdir(&base_path.join("include"))?;
     let (lib_dir, lib_path) = find_python_library(&base_path)?;
-    // Windows: directory containing python3.lib import library
     let import_lib_dir = find_import_lib_dir(&base_path);
     let version = PythonVersion::parse_from_include_dir(&include_dir)?;
 
@@ -320,12 +266,166 @@ fn discover_from_base_path(base_path: PathBuf) -> Result<PythonEnvironment> {
         lib_path,
         import_lib_dir,
         version,
-        PackageSource::Bundled, // Default; updated by caller
+        PackageSource::Bundled,
     );
-
-    // Validate the environment before returning
     env.validate()?;
+    Ok(env)
+}
 
+#[cfg(unix)]
+fn is_elf(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == *b"\x7fELF"
+}
+
+// ============================================================================
+// Simics resolver (scripts/python-path.sh via <base>/bin/mini-python)
+// ============================================================================
+
+#[cfg(not(windows))]
+const RESOLVER_NAME: &str = "mini-python";
+#[cfg(windows)]
+const RESOLVER_NAME: &str = "mini-python.bat";
+
+const RESOLVER_SCRIPT: &str = "import sys, sysconfig as s\n\
+g = s.get_config_var\n\
+for k, v in (('include', s.get_path('include')), ('libdir', g('LIBDIR')), \
+('ldlibrary', g('LDLIBRARY')), ('instsoname', g('INSTSONAME')), \
+('version', '%d.%d.%d' % sys.version_info[:3]), ('executable', sys.executable), \
+('base_prefix', sys.base_prefix)):\n    print('%s=%s' % (k, v or ''))\n";
+
+fn resolver_wrapper(simics_base: &Path) -> PathBuf {
+    simics_base.join("bin").join(RESOLVER_NAME)
+}
+
+/// What the resolver reported about the Python Simics will run
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ResolverAnswer {
+    include: String,
+    libdir: String,
+    ldlibrary: String,
+    instsoname: String,
+    version: String,
+    executable: String,
+    base_prefix: String,
+}
+
+fn parse_resolver_output(output: &str) -> Result<ResolverAnswer> {
+    let mut a = ResolverAnswer::default();
+    for line in output.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().to_string();
+        match key {
+            "include" => a.include = value,
+            "libdir" => a.libdir = value,
+            "ldlibrary" => a.ldlibrary = value,
+            "instsoname" => a.instsoname = value,
+            "version" => a.version = value,
+            "executable" => a.executable = value,
+            "base_prefix" => a.base_prefix = value,
+            _ => {}
+        }
+    }
+    if a.include.is_empty() || a.version.is_empty() {
+        return Err(anyhow!(
+            "Resolver output is missing include or version:\n{output}"
+        ));
+    }
+    Ok(a)
+}
+
+/// A Python shipped as package 1033 lives under a `simics-python-*` directory
+fn classify_source(executable: &str) -> PackageSource {
+    if executable
+        .split(['/', '\\'])
+        .any(|part| part.starts_with("simics-python-"))
+    {
+        PackageSource::SeparatePackage
+    } else {
+        PackageSource::Host
+    }
+}
+
+fn parse_version(version: &str) -> Result<PythonVersion> {
+    let parts = version
+        .split('.')
+        .map(|p| {
+            p.parse::<u32>()
+                .map_err(|e| anyhow!("Bad version '{version}': {e}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    match parts[..] {
+        [major, minor] => Ok(PythonVersion::new(major, minor, 0)),
+        [major, minor, patch, ..] => Ok(PythonVersion::new(major, minor, patch)),
+        _ => Err(anyhow!("Bad version '{version}'")),
+    }
+}
+
+/// Pick the library to link: (lib dir, lib file, import lib dir)
+fn locate_library(
+    a: &ResolverAnswer,
+    v: &PythonVersion,
+    windows: bool,
+) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    if windows {
+        let prefix = PathBuf::from(&a.base_prefix);
+        let dll = prefix.join(format!("python{}{}.dll", v.major, v.minor));
+        return Ok((prefix.clone(), dll, prefix.join("libs")));
+    }
+    let dir = PathBuf::from(&a.libdir);
+    // LDLIBRARY can be a static libpythonX.Y.a (Debian/Ubuntu); the shared one sits next to it
+    let derived = [
+        format!("libpython{}.{}.so.1.0", v.major, v.minor),
+        format!("libpython{}.{}.so", v.major, v.minor),
+    ];
+    let name = [&a.instsoname, &a.ldlibrary]
+        .into_iter()
+        .chain(derived.iter())
+        .filter(|n| n.contains(".so"))
+        .find(|n| dir.join(n).is_file())
+        .ok_or_else(|| {
+            anyhow!(
+                "No shared libpython found in {} (LDLIBRARY={}); install the Python development package",
+                dir.display(),
+                a.ldlibrary
+            )
+        })?;
+    Ok((dir.clone(), dir.join(name), dir))
+}
+
+fn try_resolver(simics_base: &Path) -> Result<PythonEnvironment> {
+    let wrapper = resolver_wrapper(simics_base);
+    let output = Command::new(&wrapper)
+        .arg("-c")
+        .arg(RESOLVER_SCRIPT)
+        .output()
+        .map_err(|e| anyhow!("Failed to run {}: {}", wrapper.display(), e))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "{} failed: {}",
+            wrapper.display(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let answer = parse_resolver_output(&String::from_utf8_lossy(&output.stdout))?;
+    let version = parse_version(&answer.version)?;
+    let (lib_dir, lib_path, import_lib_dir) = locate_library(&answer, &version, cfg!(windows))?;
+    let env = PythonEnvironment::new(
+        wrapper,
+        PathBuf::from(&answer.include),
+        lib_dir,
+        lib_path,
+        import_lib_dir,
+        version,
+        classify_source(&answer.executable),
+    );
+    env.validate()?;
     Ok(env)
 }
 
@@ -347,26 +447,6 @@ fn find_mini_python(base_path: &Path) -> Result<PathBuf> {
             mini_python_path.display()
         ))
     }
-}
-
-/// Find Python include directory with python3.X subdirectory
-fn find_python_include(base_path: &Path) -> Result<PathBuf> {
-    // Check environment variable first for compatibility
-    if let Ok(include_env) = env::var(PYTHON3_INCLUDE_ENV) {
-        // Extract path from -I flag if present
-        let include_path = if let Some(path) = include_env.strip_prefix("-I") {
-            PathBuf::from(path)
-        } else {
-            PathBuf::from(include_env)
-        };
-
-        if include_path.exists() {
-            return Ok(include_path);
-        }
-    }
-
-    let include_base = base_path.join("include");
-    find_python_subdir(&include_base)
 }
 
 /// Find the python3.X subdirectory in the include directory
@@ -429,18 +509,6 @@ fn find_import_lib_dir(base_path: &Path) -> PathBuf {
 
 /// Find Python library directory and specific library file
 fn find_python_library(base_path: &Path) -> Result<(PathBuf, PathBuf)> {
-    // Check environment variable first for compatibility
-    if let Ok(lib_env) = env::var(PYTHON3_LDFLAGS_ENV) {
-        let lib_path = PathBuf::from(lib_env);
-        if lib_path.exists() {
-            let lib_dir = lib_path
-                .parent()
-                .ok_or_else(|| anyhow!("Library path has no parent directory"))?
-                .to_path_buf();
-            return Ok((lib_dir, lib_path));
-        }
-    }
-
     let lib_dir = get_lib_dir(base_path, &PLATFORM_CONFIG)?;
     find_libpython_in_dir_with_config(&lib_dir, &PLATFORM_CONFIG)
 }
@@ -652,7 +720,7 @@ mod tests {
         } else {
             "mini-python"
         };
-        fs::write(host_dir.join("bin").join(mini_python), "")?;
+        fs::write(host_dir.join("bin").join(mini_python), b"\x7fELF")?;
 
         // Create platform-specific library structure
         #[cfg(unix)]
@@ -728,30 +796,213 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_detect_simics_major_version_from_base() -> Result<()> {
-        let base = PathBuf::from("/opt/simics/simics-7.38.0");
-        let major = detect_simics_major_version_from_base(&base)?;
-        assert_eq!(major, 7);
+    // ========================================================================
+    // Resolver, overrides, precedence
+    // ========================================================================
 
+    const STUB_OUTPUT: &str = "include=/opt/py/include/python3.12\nlibdir=/opt/py/lib\nldlibrary=libpython3.12.a\ninstsoname=libpython3.12.so.1.0\nversion=3.12.3\nexecutable=/usr/bin/python3.12\nbase_prefix=/usr\n";
+
+    /// Fake Base with a wrapper-script mini-python (the 1033/host layout) that prints `output`
+    #[cfg(unix)]
+    fn create_stub_resolver(base: &Path, output: &str, exit_code: i32) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(base.join("bin"))?;
+        let stub = base.join("bin").join("mini-python");
+        fs::write(
+            &stub,
+            format!("#!/bin/sh\ncat <<'STUB_END'\n{output}STUB_END\nexit {exit_code}\n"),
+        )?;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn stub_output_with_real_lib(root: &Path, executable: &str) -> Result<String> {
+        let lib = root.join("lib");
+        fs::create_dir_all(&lib)?;
+        fs::write(lib.join("libpython3.12.so.1.0"), "")?;
+        let include = root.join("include").join("python3.12");
+        fs::create_dir_all(&include)?;
+        Ok(format!(
+            "include={}\nlibdir={}\nldlibrary=libpython3.12.a\ninstsoname=libpython3.12.so.1.0\nversion=3.12.3\nexecutable={executable}\nbase_prefix=/usr\n",
+            include.display(),
+            lib.display()
+        ))
+    }
+
+    #[test]
+    fn test_parse_resolver_output_unix() -> Result<()> {
+        let a = parse_resolver_output(&format!("noise\n{STUB_OUTPUT}"))?;
+        assert_eq!(a.include, "/opt/py/include/python3.12");
+        assert_eq!(a.libdir, "/opt/py/lib");
+        assert_eq!(a.instsoname, "libpython3.12.so.1.0");
+        assert_eq!(a.version, "3.12.3");
+        assert_eq!(a.executable, "/usr/bin/python3.12");
         Ok(())
     }
 
     #[test]
-    fn test_detect_simics_major_version_from_base_v6() -> Result<()> {
-        let base = PathBuf::from("/opt/simics/simics-6.0.191");
-        let major = detect_simics_major_version_from_base(&base)?;
-        assert_eq!(major, 6);
-
+    fn test_parse_resolver_output_windows_paths() -> Result<()> {
+        let out = "include=C:\\Python310\\Include\nlibdir=\nldlibrary=\ninstsoname=\nversion=3.10.11\nexecutable=C:\\Python310\\python.exe\nbase_prefix=C:\\Python310\n";
+        let a = parse_resolver_output(out)?;
+        assert_eq!(a.include, "C:\\Python310\\Include");
+        assert_eq!(a.base_prefix, "C:\\Python310");
+        let v = parse_version(&a.version)?;
+        let (lib_dir, dll, import_dir) = locate_library(&a, &v, true)?;
+        assert_eq!(lib_dir, PathBuf::from("C:\\Python310"));
+        assert_eq!(dll, PathBuf::from("C:\\Python310").join("python310.dll"));
+        assert_eq!(import_dir, PathBuf::from("C:\\Python310").join("libs"));
         Ok(())
     }
 
     #[test]
-    fn test_detect_simics_major_version_from_base_invalid() {
-        let base = PathBuf::from("/opt/simics/current");
-        let err = detect_simics_major_version_from_base(&base).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("expected directory name like simics-x.x.x"));
+    fn test_parse_resolver_output_incomplete_is_error() {
+        assert!(parse_resolver_output("libdir=/x\n").is_err());
+    }
+
+    #[test]
+    fn test_classify_source() {
+        assert_eq!(
+            classify_source("/ispm/simics-python-7.21.0/linux64/bin/python3"),
+            PackageSource::SeparatePackage
+        );
+        assert_eq!(
+            classify_source("C:\\ispm\\simics-python-7.21.0\\win64\\bin\\python.exe"),
+            PackageSource::SeparatePackage
+        );
+        assert_eq!(classify_source("/usr/bin/python3.12"), PackageSource::Host);
+    }
+
+    #[test]
+    fn test_package_source_display_words() {
+        assert_eq!(PackageSource::Bundled.to_string(), "Bundled");
+        assert_eq!(PackageSource::SeparatePackage.to_string(), "1033");
+        assert_eq!(PackageSource::Host.to_string(), "Host");
+        assert_eq!(PackageSource::Override.to_string(), "Override");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolver_used_when_no_bundled_python() -> Result<()> {
+        let temp = TempDir::new()?;
+        let out = stub_output_with_real_lib(temp.path(), "/usr/bin/python3.12")?;
+        create_stub_resolver(temp.path(), &out, 0)?;
+
+        let env = discover_with_overrides(temp.path(), None, None)?;
+
+        assert_eq!(env.package_source, PackageSource::Host);
+        assert_eq!(env.version.minor, 12);
+        assert_eq!(env.mini_python, temp.path().join("bin").join("mini-python"));
+        // LDLIBRARY is static; the shared INSTSONAME is what must be linked
+        assert_eq!(env.lib_filename()?, "libpython3.12.so.1.0");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolver_reports_1033_source() -> Result<()> {
+        let temp = TempDir::new()?;
+        let out =
+            stub_output_with_real_lib(temp.path(), "/x/simics-python-7.21.0/linux64/bin/python3")?;
+        create_stub_resolver(temp.path(), &out, 0)?;
+        let env = discover_with_overrides(temp.path(), None, None)?;
+        assert_eq!(env.package_source, PackageSource::SeparatePackage);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_nothing_found_error_names_the_three_fixes() -> Result<()> {
+        let temp = TempDir::new()?;
+        create_stub_resolver(temp.path(), "", 1)?;
+        let msg = discover_with_overrides(temp.path(), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("package 1033"), "{msg}");
+        assert!(msg.contains("SIMICS_PYTHON"), "{msg}");
+        assert!(msg.contains("PATH"), "{msg}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bundled_elf_beats_resolver() -> Result<()> {
+        let temp = TempDir::new()?;
+        create_mock_simics_structure(temp.path(), "3.10")?;
+        // A resolver is present too, but must not be consulted
+        let out = stub_output_with_real_lib(temp.path(), "/usr/bin/python3.12")?;
+        create_stub_resolver(temp.path(), &out, 0)?;
+
+        let env = discover_with_overrides(temp.path(), None, None)?;
+        assert_eq!(env.package_source, PackageSource::Bundled);
+        assert_eq!(env.version.minor, 10);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bundled_wrapper_script_falls_through_to_resolver() -> Result<()> {
+        let temp = TempDir::new()?;
+        create_mock_simics_structure(temp.path(), "3.10")?;
+        // 1033 layout: linux64/bin/mini-python exists but is a script, not an ELF
+        fs::write(
+            temp.path()
+                .join(HOST_DIRNAME)
+                .join("bin")
+                .join("mini-python"),
+            "#!/bin/sh\n",
+        )?;
+        let out = stub_output_with_real_lib(temp.path(), "/usr/bin/python3.12")?;
+        create_stub_resolver(temp.path(), &out, 0)?;
+
+        let env = discover_with_overrides(temp.path(), None, None)?;
+        assert_eq!(env.package_source, PackageSource::Host);
+        assert_eq!(env.version.minor, 12);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_overrides_beat_bundled_and_resolver() -> Result<()> {
+        let temp = TempDir::new()?;
+        create_mock_simics_structure(temp.path(), "3.10")?;
+        let over = TempDir::new()?;
+        let include = over.path().join("include").join("python3.11");
+        fs::create_dir_all(&include)?;
+        let lib = over.path().join("libpython3.11.so.1.0");
+        fs::write(&lib, "")?;
+
+        let env = discover_with_overrides(
+            temp.path(),
+            Some(format!("-I{}", include.display())),
+            Some(lib.display().to_string()),
+        )?;
+        assert_eq!(env.package_source, PackageSource::Override);
+        assert_eq!(env.version.minor, 11);
+        assert_eq!(env.lib_path, lib);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_overrides_beat_resolver() -> Result<()> {
+        let temp = TempDir::new()?;
+        let out = stub_output_with_real_lib(temp.path(), "/usr/bin/python3.12")?;
+        create_stub_resolver(temp.path(), &out, 0)?;
+        let over = TempDir::new()?;
+        let include = over.path().join("python3.10");
+        fs::create_dir_all(&include)?;
+        let lib = over.path().join("libpython3.10.so.1.0");
+        fs::write(&lib, "")?;
+
+        let env = discover_with_overrides(
+            temp.path(),
+            Some(include.display().to_string()),
+            Some(lib.display().to_string()),
+        )?;
+        assert_eq!(env.package_source, PackageSource::Override);
+        assert_eq!(env.version.minor, 10);
+        assert_eq!(env.mini_python, temp.path().join("bin").join("mini-python"));
+        Ok(())
     }
 }

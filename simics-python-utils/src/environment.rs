@@ -12,6 +12,22 @@ pub enum PackageSource {
     Bundled,
     /// Found in separate Simics Python package (1033), used in Simics 7.28.0+
     SeparatePackage,
+    /// Host Python chosen by Simics' resolver (`SIMICS_PYTHON` or `python3` on `PATH`)
+    Host,
+    /// Taken from the `PYTHON3_INCLUDE` and `PYTHON3_LDFLAGS` overrides
+    Override,
+}
+
+impl std::fmt::Display for PackageSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // These words are grepped for in CI logs; do not rename them
+        f.write_str(match self {
+            Self::Bundled => "Bundled",
+            Self::SeparatePackage => "1033",
+            Self::Host => "Host",
+            Self::Override => "Override",
+        })
+    }
 }
 
 /// Complete Python environment information for Simics
@@ -184,7 +200,7 @@ impl std::fmt::Display for PythonEnvironment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "PythonEnvironment {{ version: {}, source: {:?}, mini_python: {}, include: {}, lib: {}, import_lib: {} }}",
+            "PythonEnvironment {{ version: {}, source: {}, mini_python: {}, include: {}, lib: {}, import_lib: {} }}",
             self.version,
             self.package_source,
             self.mini_python.display(),
