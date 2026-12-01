@@ -18,6 +18,4 @@ publish = true
 
 [dependencies]
 anyhow = "1.0.88"
-
-[dev-dependencies]
 tempfile = "3.12.0"

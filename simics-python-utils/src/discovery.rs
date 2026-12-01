@@ -426,19 +426,15 @@ fn locate_library(
 fn try_resolver(simics_base: &Path) -> Result<PythonEnvironment> {
     let wrapper = resolver_wrapper(simics_base);
     // Run a script file, not `-c <script>`: Rust rejects newlines and quotes in arguments to a
-    // Windows .bat wrapper ("batch file arguments are invalid").
-    let script = std::env::temp_dir().join(format!(
-        "simics-python-utils-{}-{}.py",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    // Windows .bat wrapper ("batch file arguments are invalid"). The file lives in a private
+    // directory because Python puts the script's directory first on sys.path, so a shared temp
+    // dir would let another user shadow `sysconfig`.
+    let dir = tempfile::TempDir::new()
+        .map_err(|e| anyhow!("Failed to create a temporary directory: {}", e))?;
+    let script = dir.path().join("resolve.py");
     std::fs::write(&script, RESOLVER_SCRIPT)
         .map_err(|e| anyhow!("Failed to write {}: {}", script.display(), e))?;
     let output = Command::new(&wrapper).arg(&script).output();
-    let _ = std::fs::remove_file(&script);
     let output = output.map_err(|e| anyhow!("Failed to run {}: {}", wrapper.display(), e))?;
     if !output.status.success() {
         return Err(anyhow!(
