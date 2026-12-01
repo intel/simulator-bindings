@@ -388,8 +388,15 @@ fn locate_library(
     // interpreter: its prefix's lib/ and sys/lib/ (where the package keeps libpython).
     let exe_prefix = Path::new(&a.executable).parent().and_then(Path::parent);
     let dirs: Vec<PathBuf> = std::iter::once(PathBuf::from(&a.libdir))
-        .chain([Some(PathBuf::from(&a.base_prefix)), exe_prefix.map(Path::to_path_buf)].into_iter().flatten()
-            .flat_map(|p| [p.join("lib"), p.join("sys").join("lib")]))
+        .chain(
+            [
+                Some(PathBuf::from(&a.base_prefix)),
+                exe_prefix.map(Path::to_path_buf),
+            ]
+            .into_iter()
+            .flatten()
+            .flat_map(|p| [p.join("lib"), p.join("sys").join("lib")]),
+        )
         .collect();
     // LDLIBRARY can be a static libpythonX.Y.a (Debian/Ubuntu); the shared one sits next to it
     let derived = [
@@ -408,18 +415,31 @@ fn locate_library(
     }
     Err(anyhow!(
         "No shared libpython found in {} (LDLIBRARY={}); install the Python development package",
-        dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "),
+        dirs.iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
         a.ldlibrary
     ))
 }
 
 fn try_resolver(simics_base: &Path) -> Result<PythonEnvironment> {
     let wrapper = resolver_wrapper(simics_base);
-    let output = Command::new(&wrapper)
-        .arg("-c")
-        .arg(RESOLVER_SCRIPT)
-        .output()
-        .map_err(|e| anyhow!("Failed to run {}: {}", wrapper.display(), e))?;
+    // Run a script file, not `-c <script>`: Rust rejects newlines and quotes in arguments to a
+    // Windows .bat wrapper ("batch file arguments are invalid").
+    let script = std::env::temp_dir().join(format!(
+        "simics-python-utils-{}-{}.py",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::write(&script, RESOLVER_SCRIPT)
+        .map_err(|e| anyhow!("Failed to write {}: {}", script.display(), e))?;
+    let output = Command::new(&wrapper).arg(&script).output();
+    let _ = std::fs::remove_file(&script);
+    let output = output.map_err(|e| anyhow!("Failed to run {}: {}", wrapper.display(), e))?;
     if !output.status.success() {
         return Err(anyhow!(
             "{} failed: {}",
