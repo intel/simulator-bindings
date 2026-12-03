@@ -1060,13 +1060,14 @@ impl CInterface {
         //     "" --host-type win64 --thread-safe yes --iface-py-module tsffs_interface \
         //     --py-iface-list pyiface-tsffs-interface-interface-list --py-ver 3 \
         //     --py-minor-ver 9 --user-build-id tsffs:1
-        let simics_version = detect_simics_version_from_base(&simics_base).ok_or_else(|| {
-            Error::custom(format!(
-                "Unable to determine Simics version from base path {}; \
+        let simics_version = detect_simics_version_from_base(&simics_base)
+            .ok_or_else(|| {
+                Error::custom(format!(
+                    "Unable to determine Simics version from base path {}; \
                      expected directory name like simics-x.y.z",
-                simics_base.display()
-            ))
-        })?;
+                    simics_base.display()
+                ))
+            })?;
 
         let mut module_id_cmd = Command::new(&mini_python);
         module_id_cmd.arg(
