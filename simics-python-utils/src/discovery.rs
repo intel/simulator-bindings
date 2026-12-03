@@ -373,6 +373,42 @@ fn parse_version(version: &str) -> Result<PythonVersion> {
     }
 }
 
+/// `base_prefix`, the interpreter's directory, and their parents (at most 4 levels up each)
+fn prefix_roots(a: &ResolverAnswer) -> Vec<PathBuf> {
+    let from = |p: &Path| {
+        p.ancestors()
+            .take(5)
+            .map(Path::to_path_buf)
+            .collect::<Vec<_>>()
+    };
+    let mut roots = from(Path::new(&a.base_prefix));
+    if let Some(dir) = Path::new(&a.executable).parent() {
+        roots.extend(from(dir));
+    }
+    roots.dedup();
+    roots
+}
+
+/// sysconfig's include path is not always where the package keeps the headers (on Windows the
+/// 1033 package reports `<prefix>\Include` but ships them in `win64/include/python3.X`)
+fn locate_include(a: &ResolverAnswer, v: &PythonVersion) -> PathBuf {
+    let reported = PathBuf::from(&a.include);
+    if reported.join("Python.h").is_file() {
+        return reported;
+    }
+    prefix_roots(a)
+        .iter()
+        .flat_map(|r| {
+            [
+                r.join("include")
+                    .join(format!("python{}.{}", v.major, v.minor)),
+                r.join("include"),
+            ]
+        })
+        .find(|d| d.join("Python.h").is_file())
+        .unwrap_or(reported)
+}
+
 /// Pick the library to link: (lib dir, lib file, import lib dir)
 fn locate_library(
     a: &ResolverAnswer,
@@ -380,9 +416,26 @@ fn locate_library(
     windows: bool,
 ) -> Result<(PathBuf, PathBuf, PathBuf)> {
     if windows {
-        let prefix = PathBuf::from(&a.base_prefix);
-        let dll = prefix.join(format!("python{}{}.dll", v.major, v.minor));
-        return Ok((prefix.clone(), dll, prefix.join("libs")));
+        let dll_name = format!("python{}{}.dll", v.major, v.minor);
+        let roots = prefix_roots(a);
+        // The 1033 package keeps the DLL in lib/python3.X and python3.lib in bin/py3; a python.org
+        // install keeps both under the prefix (libs/).
+        let dll_dir = roots
+            .iter()
+            .flat_map(|r| {
+                [
+                    r.clone(),
+                    r.join("lib").join(format!("python{}.{}", v.major, v.minor)),
+                ]
+            })
+            .find(|d| d.join(&dll_name).is_file())
+            .unwrap_or_else(|| PathBuf::from(&a.base_prefix));
+        let import_dir = roots
+            .iter()
+            .flat_map(|r| [r.join("libs"), r.join("bin").join("py3"), r.join("lib")])
+            .find(|d| d.join("python3.lib").is_file())
+            .unwrap_or_else(|| PathBuf::from(&a.base_prefix).join("libs"));
+        return Ok((dll_dir.clone(), dll_dir.join(dll_name), import_dir));
     }
     // 1033's conda-built sysconfig records a placeholder LIBDIR, so also look relative to the
     // interpreter: its prefix's lib/ and sys/lib/ (where the package keeps libpython).
@@ -448,7 +501,7 @@ fn try_resolver(simics_base: &Path) -> Result<PythonEnvironment> {
     let (lib_dir, lib_path, import_lib_dir) = locate_library(&answer, &version, cfg!(windows))?;
     let env = PythonEnvironment::new(
         wrapper,
-        PathBuf::from(&answer.include),
+        locate_include(&answer, &version),
         lib_dir,
         lib_path,
         import_lib_dir,
@@ -947,6 +1000,38 @@ mod tests {
         create_stub_resolver(temp.path(), &out, 0)?;
         let env = discover_with_overrides(temp.path(), None, None)?;
         assert_eq!(env.lib_filename()?, "libpython3.12.so.1.0");
+        Ok(())
+    }
+
+    #[test]
+    fn test_windows_1033_layout_finds_include_dll_and_import_lib() -> Result<()> {
+        let temp = TempDir::new()?;
+        let win64 = temp.path().join("simics-python-7.14.0").join("win64");
+        let prefix = win64.join("lib").join("python3.10");
+        fs::create_dir_all(win64.join("include").join("python3.10"))?;
+        fs::write(
+            win64.join("include").join("python3.10").join("Python.h"),
+            "",
+        )?;
+        fs::create_dir_all(win64.join("bin").join("py3"))?;
+        fs::write(win64.join("bin").join("py3").join("python3.lib"), "")?;
+        fs::create_dir_all(&prefix)?;
+        fs::write(prefix.join("python310.dll"), "")?;
+        let a = ResolverAnswer {
+            include: prefix.join("Include").display().to_string(),
+            base_prefix: prefix.display().to_string(),
+            executable: prefix.join("python.exe").display().to_string(),
+            ..ResolverAnswer::default()
+        };
+        let v = parse_version("3.10.11")?;
+        assert_eq!(
+            locate_include(&a, &v),
+            win64.join("include").join("python3.10")
+        );
+        let (lib_dir, lib_path, import_dir) = locate_library(&a, &v, true)?;
+        assert_eq!(lib_dir, prefix);
+        assert_eq!(lib_path, prefix.join("python310.dll"));
+        assert_eq!(import_dir, win64.join("bin").join("py3"));
         Ok(())
     }
 
