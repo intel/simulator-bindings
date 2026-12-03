@@ -862,6 +862,16 @@ pub mod common {
 fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed={SIMICS_BASE_ENV}");
+    // Python discovery depends on these
+    for v in [
+        "SIMICS_PYTHON",
+        "SIMICS_PYTHON_PACKAGE",
+        "PYTHON3_INCLUDE",
+        "PYTHON3_LDFLAGS",
+        "PATH",
+    ] {
+        println!("cargo:rerun-if-env-changed={v}");
+    }
 
     let base_dir_path = if let Ok(simics_base) = var(SIMICS_BASE_ENV) {
         PathBuf::from(simics_base)

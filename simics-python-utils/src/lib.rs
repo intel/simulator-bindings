@@ -5,7 +5,7 @@
 //!
 //! This crate provides unified Python detection functionality that works with both:
 //! - Bundled Simics base package (1000) that includes Python
-//! - Separate Simics Python package (1033) for Simics 7.28.0+
+//! - Separate Simics Python package (1033) or a host Python, resolved by Simics itself
 
 #![deny(clippy::unwrap_used)]
 #![deny(missing_docs)]

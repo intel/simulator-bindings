@@ -27,7 +27,7 @@ categories = [
 [build-dependencies]
 anyhow = "1.0.88"
 bindgen = "0.70.1"
-scraper = "0.20.0"
+scraper = "0.29.0"
 walkdir = "2.5.0"
 
 ispm-wrapper = { workspace = true }
